@@ -4,11 +4,13 @@
 
 ## Requirements
 
-- Python 3.10+
+- Python 3.8+
 
 ## Installation
 
-Install the package from PyPI (the distribution name is `layr-sdk`; you import the `layr` module in code):
+[![PyPI version](https://img.shields.io/pypi/v/layr-sdk)](https://pypi.org/project/layr-sdk/)
+
+Install the package from [PyPI](https://pypi.org/project/layr-sdk/) (the distribution name is `layr-sdk`; you import the `layr` module in code):
 
 ```bash
 pip install layr-sdk
