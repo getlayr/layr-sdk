@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1 — 2026-12-03
+
+- Homepage and Documentation project links point at https://www.getlayr.co and https://www.getlayr.co/docs. Added a Changelog link to this file.
+- The README states Python 3.8+, the same requirement as the package metadata, and links to the package on PyPI.
+
 ## 0.4.0 — 2026-11-18
 
 - Added optional CrewAI and AutoGen extras. CrewAI step and task callbacks record events, and `require_review_tool` runs a tool only after approval. AutoGen 0.4+ message callbacks and the same review gate do the same. Prompt and tool output text is omitted unless `capture_content=True`.

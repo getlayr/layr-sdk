@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "layr-sdk"
-version = "0.4.0"
+version = "0.4.1"
 description = "Observability for AI agents"
 authors = [
     {name = "Ben Higgins", email = "hello@getlayr.co"}
@@ -43,9 +43,10 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://getlayr.io"
-Documentation = "https://docs.getlayr.io"
+Homepage = "https://www.getlayr.co"
+Documentation = "https://www.getlayr.co/docs"
 Repository = "https://github.com/getlayr/layr-sdk"
+Changelog = "https://github.com/getlayr/layr-sdk/blob/main/CHANGELOG.md"
 Issues = "https://github.com/getlayr/layr-sdk/issues"
 
 [tool.setuptools]
