@@ -56,19 +56,19 @@ That constructor uses the OpenTelemetry exporter (`otlp`). To send events to Lay
 | Mode | `mode="production"` or `"local"` | `LAYR_MODE` |
 | Raise on export failure | `raise_on_export_error=True` | — |
 
-`endpoint` wins over `LAYR_ENDPOINT`, which wins over the default `http://localhost:3000/api/events`. A base URL such as `https://api.getlayr.co` is accepted; `/api/events` is appended when it is missing.
+`endpoint` wins over `LAYR_ENDPOINT`, which wins over the default `http://localhost:3000/api/events`. A base URL such as `https://app.getlayr.co` is accepted; `/api/events` is appended when it is missing.
 
 ```python
 agent = Agent(
     api_key="your-key",
     exporter="layr",
-    endpoint="https://api.getlayr.co",
+    endpoint="https://app.getlayr.co",
 )
 ```
 
 ```bash
 export LAYR_API_KEY="your-key"
-export LAYR_ENDPOINT="https://api.getlayr.co"
+export LAYR_ENDPOINT="https://app.getlayr.co"
 ```
 
 ```python
