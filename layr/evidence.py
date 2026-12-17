@@ -100,6 +100,7 @@ class EvidenceVerification:
     tip: str
     broken_index: Optional[int] = None
     reason: str = ""
+    gaps: int = 0
 
 
 def _fail(index: int, seen: int, reason: str) -> EvidenceVerification:
@@ -131,6 +132,7 @@ def verify_evidence_chain(
         return EvidenceVerification(ok=True, records=0, tip=tip)
 
     prev = genesis if records[0].index == 0 else records[0].prev_hash
+    gaps = 0
     for offset, record in enumerate(records):
         if offset == 0 and record.index == 0 and record.prev_hash != genesis:
             return _fail(record.index, len(records), "prev_hash mismatch")
@@ -150,6 +152,8 @@ def verify_evidence_chain(
             return _fail(record.index, len(records), str(exc))
         if expected != record.evidence_hash:
             return _fail(record.index, len(records), "evidence_hash mismatch")
+        if record.payload.get("evidence_kind") == "gap" or record.payload.get("action_type") == "chain_gap":
+            gaps += 1
         stamped = record.payload.get("timestamp")
         if stamped is not None and stamped != record.timestamp:
             return _fail(record.index, len(records), "timestamp mismatch")
@@ -160,15 +164,37 @@ def verify_evidence_chain(
 
     if expected_tip is not None and prev != expected_tip:
         return _fail(records[-1].index, len(records), "chain tip mismatch")
-    return EvidenceVerification(ok=True, records=len(records), tip=prev)
+    return EvidenceVerification(ok=True, records=len(records), tip=prev, gaps=gaps)
 
 
 class EvidenceLog:
-    """Append-only hash chain kept on the agent that emitted the events."""
+    """Append-only hash chain kept on the agent that emitted the events.
 
-    def __init__(self, genesis: str = GENESIS_HASH) -> None:
+    A new log starts at ``GENESIS_HASH``. Pass ``tip`` and ``next_index`` to
+    resume a chain whose earlier records live in a store. Records appended
+    after that stay in memory; ``tip`` still follows the resumed head.
+    """
+
+    def __init__(
+        self,
+        genesis: str = GENESIS_HASH,
+        *,
+        tip: Optional[str] = None,
+        next_index: int = 0,
+    ) -> None:
+        if isinstance(next_index, bool) or not isinstance(next_index, int) or next_index < 0:
+            raise EvidenceError("next_index must be a non-negative integer")
+        if next_index == 0:
+            if tip not in (None, genesis):
+                raise EvidenceError("a new chain must start at the genesis hash")
+            resolved_tip = genesis
+        else:
+            if not isinstance(tip, str) or not tip or tip == genesis:
+                raise EvidenceError("resuming a chain requires the previous tip")
+            resolved_tip = tip
         self._genesis = genesis
-        self._tip = genesis
+        self._tip = resolved_tip
+        self._next_index = next_index
         self._records: List[EvidenceRecord] = []
         self._lock = Lock()
 
@@ -196,7 +222,7 @@ class EvidenceLog:
         row cannot be renumbered without changing the tip.
         """
         with self._lock:
-            index = len(self._records)
+            index = self._next_index
             body: Dict[str, object] = dict(payload)
             body["evidence_index"] = index
             if "timestamp" in body and body["timestamp"] != timestamp:
@@ -207,7 +233,7 @@ class EvidenceLog:
             canonical = _canonicalize(body)
             if not isinstance(canonical, dict):
                 raise EvidenceError("evidence payload must be an object")
-            prev = self._tip if self._records else self._genesis
+            prev = self._tip
             digest = compute_evidence_hash(prev, canonical, timestamp)
             record = EvidenceRecord(
                 index=index,
@@ -218,11 +244,36 @@ class EvidenceLog:
             )
             self._records.append(record)
             self._tip = digest
+            self._next_index = index + 1
+            return record
+
+    @property
+    def next_index(self) -> int:
+        with self._lock:
+            return self._next_index
+
+    def rollback_last(self) -> EvidenceRecord:
+        """Remove the newest in-memory record when it could not be stored."""
+        with self._lock:
+            if not self._records:
+                raise EvidenceError("no evidence record to roll back")
+            record = self._records.pop()
+            self._next_index -= 1
+            if self._records:
+                self._tip = self._records[-1].evidence_hash
+            elif self._next_index == 0:
+                self._tip = self._genesis
+            else:
+                self._tip = record.prev_hash
             return record
 
     def verify(self, *, expected_tip: Optional[str] = None) -> EvidenceVerification:
         snapshot = self.records()
         tip = expected_tip if expected_tip is not None else self.tip
+        if not snapshot:
+            if tip == self._tip:
+                return EvidenceVerification(ok=True, records=0, tip=self._tip)
+            return _fail(self._next_index, 0, "chain tip mismatch")
         return verify_evidence_chain(snapshot, genesis=self._genesis, expected_tip=tip)
 
 

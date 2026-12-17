@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from dataclasses import dataclass
 from threading import Lock
-from typing import Callable, Dict, List, Mapping, Optional, Union, cast
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Union, cast
 
 from layr.anomaly import Baselines, compute_deviation, is_anomalous
+from layr.chainstore import ChainGap, ChainStore, MemoryOutbox
 from layr.event import build_event
-from layr.evidence import EvidenceLog
+from layr.evidence import EvidenceLog, EvidenceRecord
 from layr.exceptions import ConfigurationError, EvidenceError, ExportError, ReviewError
 from layr.exporters.base import BaseExporter
 from layr.exporters.datadog import DatadogExporter
@@ -28,6 +30,7 @@ from layr.review import (
     RecordedOutcome,
     ReviewBackend,
     ReviewDecision,
+    QueuedReview,
     ReviewRequest,
     ReviewResolution,
     TimeoutAction,
@@ -35,6 +38,7 @@ from layr.review import (
     action_for_outcome,
     decision_from_events,
     evidence_kind_for_outcome,
+    reviewer_evidence,
     validate_enforcement,
     validate_explicit_outcome,
     validate_timeout_action,
@@ -82,6 +86,24 @@ def _log_exporter_choice(
 
 
 @dataclass
+class DeliveryStats:
+    """What happened to events after ``track`` accepted them.
+
+    ``outbox_pending`` is evidence still waiting to be exported. ``dropped``
+    counts events that will not be retried. ``last_error`` is the most recent
+    export or queue failure, including ones that were kept in the outbox.
+    """
+
+    enqueued: int = 0
+    exported: int = 0
+    dropped: int = 0
+    export_failures: int = 0
+    outbox_pending: int = 0
+    gaps_recorded: int = 0
+    last_error: str = ""
+
+
+@dataclass
 class AgentConfig:
     api_key: str
     agent_name: str
@@ -119,6 +141,11 @@ class Agent:
         retention_immutable: Optional[bool] = None,
         endpoint: Optional[str] = None,
         raise_on_export_error: bool = False,
+        agent_id: Optional[str] = None,
+        chain_id: Optional[str] = None,
+        chain_store: Optional[str] = None,
+        evidence_fail_closed: bool = True,
+        on_delivery_failure: Optional[Callable[[str], None]] = None,
     ) -> None:
         resolved_api_key = api_key or env("LAYR_API_KEY")
         if not resolved_api_key:
@@ -139,7 +166,12 @@ class Agent:
             exporter=resolved_exporter,
             mode=mode or env("LAYR_MODE", "production") or "production",
         )
-        self.agent_id = generate_id()
+        self.agent_id = _resolve_agent_id(agent_id)
+        self.chain_id = _resolve_chain_id(
+            chain_id,
+            agent_name=self.config.agent_name,
+            environment=self.config.environment,
+        )
         self._session: SessionState = new_session("sdk_init")
         self._lock = Lock()
         self._queue: "asyncio.Queue[LayrEvent]" = asyncio.Queue(maxsize=5000)
@@ -149,6 +181,22 @@ class Agent:
         self._shutdown = False
         self._fail_silent = fail_silent
         self._raise_on_export_error = raise_on_export_error
+        self._evidence_fail_closed = evidence_fail_closed
+        self._on_delivery_failure = on_delivery_failure
+        self._stats = DeliveryStats()
+        self._overflow: List[LayrEvent] = []
+        self._outbox_in_queue: set[str] = set()
+        self._outbox_not_before = 0.0
+        self._startup_events: List[LayrEvent] = []
+        self._recording_gap = False
+        self._queued: Dict[str, QueuedReview] = {}
+        store_path = chain_store if chain_store else env("LAYR_CHAIN_STORE")
+        self._store: Optional[ChainStore] = None
+        if isinstance(store_path, str) and store_path.strip():
+            self._store = ChainStore(store_path.strip(), self.chain_id)
+        self._outbox: Union[MemoryOutbox, ChainStore] = (
+            self._store if self._store is not None else MemoryOutbox()
+        )
         self._anomaly_detection = anomaly_detection
         self._on_anomaly = on_anomaly
         self._baselines = Baselines(
@@ -182,6 +230,9 @@ class Agent:
             api_key_from_env=env("LAYR_API_KEY") is not None,
             implicit_layr=implicit_layr,
         )
+        if self._store is not None:
+            self._resume_chain()
+            self._load_queued_reviews()
 
     def _make_exporter(
         self,
@@ -227,7 +278,7 @@ class Agent:
         if self._worker_loop is not None and self._worker_loop is not loop:
             if self._worker is not None and not self._worker.done():
                 raise ExportError("agent is already running on another event loop")
-            self._queue = asyncio.Queue(maxsize=5000)
+            self._detach_queue()
             self._worker = None
         self._worker_loop = loop
         if self._worker is None or self._worker.done():
@@ -235,34 +286,158 @@ class Agent:
 
     async def _run_worker(self) -> None:
         while not self._shutdown:
-            batch: List[LayrEvent] = []
+            batch = await self._collect_batch(block=True)
+            if not batch:
+                continue
+            try:
+                await self._send_with_retry(batch)
+            except ExportError as exc:
+                self._note_failure(str(exc))
+                return
+
+    async def _collect_batch(self, *, block: bool) -> List[LayrEvent]:
+        batch: List[LayrEvent] = []
+        self._take_overflow(batch)
+        if block and not batch:
             try:
                 first = await asyncio.wait_for(
                     self._queue.get(), timeout=self._flush_interval
                 )
                 batch.append(first)
             except asyncio.TimeoutError:
+                pass
+        self._drain_queue_into(batch)
+        self._take_outbox(batch)
+        return batch
+
+    def _take_overflow(self, batch: List[LayrEvent]) -> None:
+        while self._overflow and len(batch) < self._batch_size:
+            batch.append(self._overflow.pop(0))
+
+    def _drain_queue_into(self, batch: List[LayrEvent]) -> None:
+        while len(batch) < self._batch_size:
+            try:
+                batch.append(self._queue.get_nowait())
+            except asyncio.QueueEmpty:
+                return
+
+    def _take_outbox(self, batch: List[LayrEvent]) -> None:
+        if time.monotonic() < self._outbox_not_before:
+            return
+        for event in self._outbox.pending(self._batch_size):
+            if len(batch) >= self._batch_size:
+                return
+            digest = event.evidence_hash
+            if not digest or digest in self._outbox_in_queue:
                 continue
-            while len(batch) < self._batch_size:
-                try:
-                    batch.append(self._queue.get_nowait())
-                except asyncio.QueueEmpty:
-                    break
-            await self._send_with_retry(batch)
+            self._outbox_in_queue.add(digest)
+            batch.append(event)
+
+    def _detach_queue(self) -> None:
+        while True:
+            try:
+                self._overflow.append(self._queue.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+        self._queue = asyncio.Queue(maxsize=self._queue.maxsize)
 
     async def _send_with_retry(self, events: List[LayrEvent]) -> None:
+        if not events:
+            return
         delay = 0.1
+        last_exc: Optional[BaseException] = None
         for attempt in range(5):
             try:
-                await self._exporter.export(events)
+                await self._export_once(events)
                 return
             except Exception as exc:
+                last_exc = exc
+                self._stats.export_failures += 1
                 if attempt == 4:
-                    if self._fail_silent and not self._raise_on_export_error:
-                        return
-                    raise ExportError(str(exc)) from exc
+                    break
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 2.0)
+        if last_exc is None:
+            last_exc = ExportError("export failed")
+        await self._finish_failure(events, last_exc)
+
+    async def _export_once(self, events: Sequence[LayrEvent]) -> None:
+        exporter = self._exporter
+        if hasattr(exporter, "delivery_error"):
+            setattr(exporter, "delivery_error", None)
+        try:
+            await exporter.export(events)
+        except Exception as exc:
+            raise ExportError(str(exc)) from exc
+        error = getattr(exporter, "delivery_error", None)
+        if isinstance(error, str) and error:
+            raise ExportError(error)
+        self._mark_exported(events)
+
+    def _mark_exported(self, events: Sequence[LayrEvent]) -> None:
+        hashes = [event.evidence_hash for event in events if event.evidence_hash]
+        if hashes:
+            self._outbox.mark_sent(hashes)
+            for digest in hashes:
+                self._outbox_in_queue.discard(digest)
+        self._stats.exported += len(events)
+
+    async def _finish_failure(self, events: Sequence[LayrEvent], exc: BaseException) -> None:
+        message = str(exc)
+        self._outbox_not_before = time.monotonic() + self._flush_interval
+        evidence_events = [event for event in events if event.evidence_hash]
+        plain_events = [event for event in events if not event.evidence_hash]
+        for event in evidence_events:
+            self._outbox_in_queue.discard(event.evidence_hash)
+        kept = 0
+        drop: List[LayrEvent] = []
+        for event in evidence_events:
+            if (
+                self._evidence_fail_closed
+                or event.evidence_kind == "gap"
+                or self._recording_gap
+            ):
+                kept += 1
+            else:
+                drop.append(event)
+        if kept:
+            logger.error(
+                "Layr kept %s evidence event(s) in the outbox after export failed: %s",
+                kept,
+                message,
+            )
+            self._note_failure(f"evidence export failed: {message}")
+        if drop:
+            self._outbox.discard([event.evidence_hash for event in drop])
+            self._stats.dropped += len(drop)
+            logger.error(
+                "Layr dropped %s evidence event(s) after export failed: %s",
+                len(drop),
+                message,
+            )
+            self._note_failure(f"dropped {len(drop)} evidence event(s): {message}")
+            await self._record_delivery_gap(drop, "export_exhausted")
+        if plain_events and self._fail_silent and not self._raise_on_export_error:
+            self._stats.dropped += len(plain_events)
+            logger.error(
+                "Layr dropped %s event(s) after export failed: %s",
+                len(plain_events),
+                message,
+            )
+            self._note_failure(
+                f"dropped {len(plain_events)} event(s) after export failed: {message}"
+            )
+        elif plain_events:
+            raise ExportError(message) from exc
+        if self._raise_on_export_error and evidence_events:
+            raise ExportError(message) from exc
+        if (
+            self.config.mode == "local"
+            and evidence_events
+            and self._evidence_fail_closed
+            and not self._recording_gap
+        ):
+            raise ExportError(message) from exc
 
     def session_start(self, triggered_by: str) -> None:
         with self._lock:
@@ -337,7 +512,6 @@ class Agent:
             event.deviation_from_baseline = compute_deviation(event, self._baselines)
             self._session.total_cost += event.estimated_cost_usd
 
-        await self._ensure_worker()
         if (
             self._anomaly_detection
             and is_anomalous(event, self._baselines)
@@ -345,16 +519,60 @@ class Agent:
         ):
             self._on_anomaly(event)
 
-        if self.config.mode == "local":
-            await self._exporter.export([event])
-            return event
+        self._persist_evidence_event(event)
+        await self._deliver(event)
+        return event
 
+    async def _deliver(self, event: LayrEvent) -> None:
+        await self._drain_startup()
+        await self._deliver_one(event)
+
+    async def _drain_startup(self) -> None:
+        pending = self._startup_events
+        if not pending:
+            return
+        self._startup_events = []
+        for event in pending:
+            await self._deliver_one(event)
+
+    async def _deliver_one(self, event: LayrEvent) -> None:
+        evidence = bool(event.evidence_hash)
+        if self.config.mode == "local":
+            if evidence and self._store is None:
+                self._outbox.put(event)
+            await self._export_local(event)
+            return
+        await self._ensure_worker()
+        if evidence and self._store is None:
+            self._outbox.put(event)
         try:
             self._queue.put_nowait(event)
         except asyncio.QueueFull:
+            if evidence:
+                self._stats.enqueued += 1
+                logger.warning(
+                    "Layr export queue is full; evidence %s is held in the outbox",
+                    event.evidence_hash,
+                )
+                return
             if not self._fail_silent:
                 raise ExportError("event queue is full")
-        return event
+            self._stats.dropped += 1
+            self._note_failure("event queue is full")
+            logger.error(
+                "Layr dropped 1 event because the export queue is full (maxsize=%s)",
+                self._queue.maxsize,
+            )
+            return
+        if evidence:
+            self._outbox_in_queue.add(event.evidence_hash)
+        self._stats.enqueued += 1
+
+    async def _export_local(self, event: LayrEvent) -> None:
+        try:
+            await self._export_once([event])
+        except ExportError as exc:
+            await self._finish_failure([event], exc)
 
     @property
     def evidence_log(self) -> EvidenceLog:
@@ -374,14 +592,22 @@ class Agent:
         enforcement: str = "enforce",
         backend: Optional[ReviewBackend] = None,
         review_id: Optional[str] = None,
+        reviewer_id: str = "",
+        reviewer_id_source: str = "",
+        reviewer_verification: str = "",
     ) -> ReviewDecision:
         """Pause a decision until a named human resolves it.
 
         Emits ``review_requested`` immediately, then one of ``review_approved``,
         ``review_overridden``, ``review_escalated``, or ``review_timed_out``.
         A timeout with ``on_timeout="escalate"`` emits both the timeout and the
-        escalation. ``enforcement="shadow"`` records the request and returns
-        without waiting.
+        escalation. ``on_timeout="queue"`` records the timeout and keeps the
+        review for ``resolve_queued_review``. ``enforcement="shadow"`` records
+        the request and returns without waiting.
+
+        ``reviewer_id``, ``reviewer_id_source``, and ``reviewer_verification``
+        are stored in the hashed evidence when set. A reviewer id with no
+        verification method is recorded as ``unverified``.
 
         Use ``require_review_sync`` from code that is not already async.
         """
@@ -396,6 +622,9 @@ class Agent:
             enforcement=enforcement,
             backend=backend,
             review_id=review_id,
+            reviewer_id=reviewer_id,
+            reviewer_id_source=reviewer_id_source,
+            reviewer_verification=reviewer_verification,
         )
 
     def require_review_sync(
@@ -411,6 +640,9 @@ class Agent:
         enforcement: str = "enforce",
         backend: Optional[ReviewBackend] = None,
         review_id: Optional[str] = None,
+        reviewer_id: str = "",
+        reviewer_id_source: str = "",
+        reviewer_verification: str = "",
     ) -> ReviewDecision:
         """Blocking wrapper around ``require_review`` for sync callers."""
         try:
@@ -428,6 +660,9 @@ class Agent:
                     enforcement=enforcement,
                     backend=backend,
                     review_id=review_id,
+                    reviewer_id=reviewer_id,
+                    reviewer_id_source=reviewer_id_source,
+                    reviewer_verification=reviewer_verification,
                 )
             )
         raise ReviewError(
@@ -441,6 +676,9 @@ class Agent:
         outcome: str,
         reason: str = "",
         summary: Optional[Dict[str, object]] = None,
+        reviewer_id: str = "",
+        reviewer_id_source: str = "",
+        reviewer_verification: str = "",
     ) -> LayrEvent:
         """Record an explicit approve or reject without pausing."""
         explicit = validate_explicit_outcome(outcome)
@@ -456,6 +694,9 @@ class Agent:
             reason=reason.strip(),
             summary=summary,
             intent="human_review",
+            reviewer_id=reviewer_id,
+            reviewer_id_source=reviewer_id_source,
+            reviewer_verification=reviewer_verification,
         )
 
     async def override(
@@ -466,6 +707,9 @@ class Agent:
         to_action: str,
         reason: str,
         summary: Optional[Dict[str, object]] = None,
+        reviewer_id: str = "",
+        reviewer_id_source: str = "",
+        reviewer_verification: str = "",
     ) -> LayrEvent:
         """Record a named human replacing one action with another."""
         if not reason.strip():
@@ -483,6 +727,9 @@ class Agent:
                 "from_action": _require_text(from_action, "from_action"),
                 "to_action": _require_text(to_action, "to_action"),
             },
+            reviewer_id=reviewer_id,
+            reviewer_id_source=reviewer_id_source,
+            reviewer_verification=reviewer_verification,
         )
 
     async def escalate(
@@ -492,6 +739,9 @@ class Agent:
         to_reviewer: str,
         reason: str,
         summary: Optional[Dict[str, object]] = None,
+        reviewer_id: str = "",
+        reviewer_id_source: str = "",
+        reviewer_verification: str = "",
     ) -> LayrEvent:
         """Record a handoff from one named reviewer to another."""
         if not reason.strip():
@@ -508,6 +758,9 @@ class Agent:
             summary=summary,
             intent="escalate",
             extra={"from_reviewer": source, "to_reviewer": target},
+            reviewer_id=reviewer_id,
+            reviewer_id_source=reviewer_id_source,
+            reviewer_verification=reviewer_verification,
         )
 
     async def configure_retention(
@@ -550,6 +803,9 @@ class Agent:
         enforcement: str,
         backend: Optional[ReviewBackend],
         review_id: Optional[str],
+        reviewer_id: str,
+        reviewer_id_source: str,
+        reviewer_verification: str,
     ) -> ReviewDecision:
         decision_key = _require_text(decision_id, "decision_id")
         action_name = _require_text(action, "action")
@@ -583,6 +839,9 @@ class Agent:
             summary=summary,
             intent=action_name,
             extra={**common, "review_latency_ms": 0},
+            reviewer_id=reviewer_id,
+            reviewer_id_source=reviewer_id_source,
+            reviewer_verification=reviewer_verification,
         )
         events = [requested]
         if mode == "shadow":
@@ -609,6 +868,10 @@ class Agent:
             requested_at=requested.timestamp,
             evidence_hash=requested.evidence_hash,
             escalate_to=escalate_to,
+            reviewer_id=reviewer_id,
+            reviewer_id_source=reviewer_id_source,
+            reviewer_verification=reviewer_verification,
+            chain_id=self.chain_id,
         )
         try:
             await active.open_review(request)
@@ -635,6 +898,9 @@ class Agent:
                 requested_at=requested.timestamp,
                 latency_ms=latency_ms,
                 events=events,
+                reviewer_id=reviewer_id,
+                reviewer_id_source=reviewer_id_source,
+                reviewer_verification=reviewer_verification,
             )
 
         outcome = resolution.outcome
@@ -667,6 +933,10 @@ class Agent:
             summary=summary,
             intent=action_name,
             extra=extra,
+            reviewer_id=resolution.reviewer_id,
+            reviewer_id_source=resolution.reviewer_id_source,
+            reviewer_verification=resolution.reviewer_verification,
+            callback_authenticated=resolution.callback_authenticated,
         )
         events.append(event)
         return decision_from_events(
@@ -695,6 +965,9 @@ class Agent:
         requested_at: str,
         latency_ms: int,
         events: List[LayrEvent],
+        reviewer_id: str = "",
+        reviewer_id_source: str = "",
+        reviewer_verification: str = "",
     ) -> ReviewDecision:
         timeout_reason = f"review timed out after {timeout_s}s ({timeout_action})"
         base_extra: Dict[str, object] = {
@@ -707,6 +980,8 @@ class Agent:
             "requested_at": requested_at,
             "review_latency_ms": latency_ms,
         }
+        if timeout_action == "queue":
+            base_extra["queued"] = True
         timed_out = await self._emit_evidence(
             action_type="review_timed_out",
             evidence_kind="human_review",
@@ -719,8 +994,31 @@ class Agent:
             intent=action,
             automatic=True,
             extra=base_extra,
+            reviewer_id=reviewer_id,
+            reviewer_id_source=reviewer_id_source,
+            reviewer_verification=reviewer_verification,
         )
         events.append(timed_out)
+        if timeout_action == "queue":
+            self._remember_queued_review(
+                QueuedReview(
+                    review_id=review_id,
+                    decision_id=decision_id,
+                    action=action,
+                    reviewer=reviewer,
+                    summary=dict(summary or {}),
+                    requested_at=requested_at,
+                    queued_at=timed_out.timestamp,
+                    request_evidence_hash=timed_out.evidence_hash,
+                    timeout_s=float(timeout_s),
+                    escalate_to=escalate_to,
+                    agent_id=self.agent_id,
+                    chain_id=self.chain_id,
+                    reviewer_id=reviewer_id,
+                    reviewer_id_source=reviewer_id_source,
+                    reviewer_verification=reviewer_verification,
+                )
+            )
         if timeout_action == "escalate":
             escalate_reason = f"review timed out after {timeout_s}s and was escalated"
             escalated = await self._emit_evidence(
@@ -738,6 +1036,9 @@ class Agent:
                     "from_reviewer": reviewer,
                     "to_reviewer": escalate_to,
                 },
+                reviewer_id=reviewer_id,
+                reviewer_id_source=reviewer_id_source,
+                reviewer_verification=reviewer_verification,
             )
             events.append(escalated)
             return decision_from_events(
@@ -786,6 +1087,10 @@ class Agent:
         intent: str = "",
         automatic: bool = False,
         extra: Optional[Dict[str, object]] = None,
+        reviewer_id: str = "",
+        reviewer_id_source: str = "",
+        reviewer_verification: str = "",
+        callback_authenticated: Optional[bool] = None,
     ) -> LayrEvent:
         if summary is None:
             summary_value: Dict[str, object] = {}
@@ -813,7 +1118,16 @@ class Agent:
                 "summary": summary_value,
                 "timestamp": timestamp,
                 "automatic": automatic,
+                "chain_id": self.chain_id,
             }
+        )
+        payload.update(
+            reviewer_evidence(
+                reviewer_id=reviewer_id,
+                reviewer_id_source=reviewer_id_source,
+                reviewer_verification=reviewer_verification,
+                callback_authenticated=callback_authenticated,
+            )
         )
         payload.update(self._retention_metadata())
         try:
@@ -835,21 +1149,316 @@ class Agent:
             timestamp=timestamp,
         )
 
+    @property
+    def delivery_stats(self) -> DeliveryStats:
+        """Export counters, including evidence still sitting in the outbox."""
+        return DeliveryStats(
+            enqueued=self._stats.enqueued,
+            exported=self._stats.exported,
+            dropped=self._stats.dropped,
+            export_failures=self._stats.export_failures,
+            outbox_pending=len(self._outbox),
+            gaps_recorded=self._stats.gaps_recorded,
+            last_error=self._stats.last_error,
+        )
+
+    def queued_reviews(self) -> List[QueuedReview]:
+        """Reviews retained after ``on_timeout="queue"``."""
+        with self._lock:
+            return list(self._queued.values())
+
+    async def resolve_queued_review(
+        self, review_id: str, resolution: ReviewResolution
+    ) -> ReviewDecision:
+        """Record a later human decision for a review that was queued on timeout.
+
+        The original call still returned ``timed_out``. This appends the human
+        outcome to the same hash chain and removes the review from the queue.
+        """
+        if not isinstance(resolution, ReviewResolution):
+            raise ReviewError("resolution must be a ReviewResolution")
+        item = self._take_queued_review(review_id)
+        if item is None:
+            raise ReviewError(f"unknown queued review: {review_id}")
+        outcome = resolution.outcome
+        extra: Dict[str, object] = {
+            "action": item.action,
+            "review_id": item.review_id,
+            "queued": True,
+            "resolved_after_timeout": True,
+            "requested_at": item.requested_at,
+            "on_timeout": "queue",
+            "timeout_s": item.timeout_s,
+            "escalate_to": item.escalate_to,
+            "from_action": item.action,
+        }
+        to_action = ""
+        to_reviewer = ""
+        if outcome == "overridden":
+            to_action = resolution.to_action
+            extra["to_action"] = to_action
+        elif outcome == "escalated":
+            to_reviewer = resolution.to_reviewer or item.escalate_to
+            extra["from_reviewer"] = item.reviewer
+            extra["to_reviewer"] = to_reviewer
+        elif outcome == "approved":
+            pass
+        else:
+            _assert_never(outcome)
+        try:
+            event = await self._emit_evidence(
+                action_type=action_for_outcome(outcome),
+                evidence_kind=evidence_kind_for_outcome(outcome),
+                decision_id=item.decision_id,
+                outcome=outcome,
+                reviewer=resolution.reviewer,
+                reason=resolution.reason,
+                summary=item.summary,
+                intent=item.action,
+                extra=extra,
+                reviewer_id=resolution.reviewer_id,
+                reviewer_id_source=resolution.reviewer_id_source,
+                reviewer_verification=resolution.reviewer_verification,
+                callback_authenticated=resolution.callback_authenticated,
+            )
+        except Exception:
+            self._remember_queued_review(item)
+            raise
+        return decision_from_events(
+            outcome=outcome,
+            reviewer=resolution.reviewer,
+            reason=resolution.reason,
+            decision_id=item.decision_id,
+            review_id=item.review_id,
+            events=[event],
+            to_action=to_action,
+            to_reviewer=to_reviewer,
+        )
+
     async def flush(self) -> None:
-        pending: List[LayrEvent] = []
+        await self._drain_startup()
+        attempted: set[str] = set()
         while True:
-            try:
-                pending.append(self._queue.get_nowait())
-            except asyncio.QueueEmpty:
-                break
-        if pending:
-            await self._send_with_retry(pending)
+            self._outbox_not_before = 0.0
+            batch: List[LayrEvent] = []
+            self._take_overflow(batch)
+            self._drain_queue_into(batch)
+            self._take_outbox(batch)
+            fresh: List[LayrEvent] = []
+            for event in batch:
+                digest = event.evidence_hash
+                if digest and digest in attempted:
+                    self._outbox_in_queue.discard(digest)
+                    continue
+                if digest:
+                    attempted.add(digest)
+                fresh.append(event)
+            if not fresh:
+                return
+            await self._send_with_retry(fresh)
 
     async def aclose(self) -> None:
         self._shutdown = True
-        await self.flush()
-        await self._exporter.close()
-        await self.review_backend.aclose()
+        try:
+            await self.flush()
+        finally:
+            await self._exporter.close()
+            await self.review_backend.aclose()
+            if self._store is not None:
+                self._store.close()
+                self._store = None
+                self._outbox = MemoryOutbox()
+
+
+    def _note_failure(self, message: str) -> None:
+        self._stats.last_error = message
+        callback = self._on_delivery_failure
+        if callback is None:
+            return
+        try:
+            callback(message)
+        except Exception:
+            logger.exception("on_delivery_failure callback failed")
+
+    def _persist_evidence_event(self, event: LayrEvent) -> None:
+        if not event.evidence_hash or self._store is None:
+            return
+        record = _record_from_event(event)
+        try:
+            self._store.append_evidence(record, event)
+        except Exception as exc:
+            _rollback_hash(self._evidence_log, event.evidence_hash)
+            raise ExportError(f"evidence could not be stored: {exc}") from exc
+
+    def _resume_chain(self) -> None:
+        if self._store is None:
+            return
+        resume = self._store.inspect()
+        self._evidence_log = EvidenceLog(tip=resume.tip, next_index=resume.next_index)
+        if resume.gap is not None:
+            self._install_gap(resume.gap)
+
+    def _install_gap(self, gap: ChainGap) -> None:
+        timestamp = utc_now_iso()
+        payload = _gap_payload(
+            gap,
+            timestamp=timestamp,
+            agent_id=self.agent_id,
+            agent_name=self.config.agent_name,
+            session_id=self._session.session_id,
+            chain_id=self.chain_id,
+            dropped_hashes=[],
+        )
+        try:
+            record = self._evidence_log.append(payload, timestamp)
+        except EvidenceError as exc:
+            raise ConfigurationError(f"could not record chain gap: {exc}") from exc
+        event = self._event_for_evidence(
+            record,
+            action_type="chain_gap",
+            success=False,
+            intent="chain_gap",
+            target="chain_gap",
+        )
+        try:
+            if self._store is None:
+                self._outbox.put(event)
+            else:
+                self._store.commit_gap(
+                    record,
+                    event,
+                    quarantine_from=gap.quarantine_from,
+                    quarantine_reason=gap.reason,
+                )
+        except Exception as exc:
+            _rollback_hash(self._evidence_log, record.evidence_hash)
+            raise ConfigurationError(f"could not record chain gap: {exc}") from exc
+        self._startup_events.append(event)
+        self._stats.gaps_recorded += 1
+        logger.error(
+            "Layr recorded a chain gap (%s) at index %s: expected_tip=%s found_tip=%s",
+            gap.reason,
+            record.index,
+            gap.expected_tip,
+            gap.found_tip,
+        )
+
+    async def _record_delivery_gap(self, events: Sequence[LayrEvent], reason: str) -> None:
+        if self._recording_gap:
+            return
+        self._recording_gap = True
+        try:
+            hashes = [event.evidence_hash for event in events if event.evidence_hash]
+            gap = ChainGap(
+                reason=reason,
+                expected_tip=self._evidence_log.tip,
+                found_tip=self._evidence_log.tip,
+                broken_index=self._evidence_log.next_index,
+                dropped_count=len(events),
+                quarantine_from=None,
+            )
+            await self._emit_evidence(
+                action_type="chain_gap",
+                evidence_kind="gap",
+                decision_id="chain_gap",
+                outcome="gap",
+                reviewer="",
+                reason=reason,
+                success=False,
+                intent="chain_gap",
+                automatic=True,
+                extra=_gap_fields(gap, dropped_hashes=hashes),
+            )
+            self._stats.gaps_recorded += 1
+        except Exception:
+            logger.exception("Layr could not record a chain gap")
+        finally:
+            self._recording_gap = False
+
+    def _event_for_evidence(
+        self,
+        record: EvidenceRecord,
+        *,
+        action_type: str,
+        success: bool,
+        intent: str,
+        target: str,
+    ) -> LayrEvent:
+        metadata: Dict[str, object] = dict(record.payload)
+        metadata["prev_hash"] = record.prev_hash
+        metadata["evidence_hash"] = record.evidence_hash
+        metadata["decided_at"] = record.timestamp
+        metadata["evidence_payload"] = dict(record.payload)
+        with self._lock:
+            session = self._session
+            actions_per_hour = float(session.action_count)
+            parent = self._parent_agent_id
+            handoff = self._handoff_count
+            depth = self._delegation_depth
+            network = self._network_id
+            cost = self._session.total_cost
+            error_rate = session.error_count / max(session.action_count, 1)
+        return build_event(
+            agent_id=self.agent_id,
+            agent_name=self.config.agent_name,
+            agent_version=self.config.agent_version,
+            framework=self.config.framework,
+            environment=self.config.environment,
+            default_model=self.config.model,
+            session=session,
+            action_type=action_type,
+            action_target=target,
+            action_duration_ms=0,
+            action_success=success,
+            action_error="" if success else "chain_gap",
+            intent=intent,
+            reasoning=str(record.payload.get("reason", "")),
+            confidence=1.0,
+            tools_considered=None,
+            tools_used=None,
+            input_tokens=0,
+            output_tokens=0,
+            prompt_version="",
+            parent_agent_id=parent,
+            handoff_count=handoff,
+            delegation_depth=depth,
+            network_id=network,
+            actions_per_hour=actions_per_hour,
+            cost_per_hour_usd=cost,
+            error_rate=error_rate,
+            deviation_from_baseline=0.0,
+            metadata=metadata,
+            model=None,
+            timestamp=record.timestamp,
+        )
+
+    def _remember_queued_review(self, item: QueuedReview) -> None:
+        with self._lock:
+            self._queued[item.review_id] = item
+        if self._store is not None:
+            self._store.save_queued(
+                item.review_id,
+                item.queued_at,
+                json.dumps(item.to_dict(), sort_keys=True, separators=(",", ":")),
+            )
+
+    def _take_queued_review(self, review_id: str) -> Optional[QueuedReview]:
+        with self._lock:
+            item = self._queued.pop(review_id, None)
+        if item is None:
+            return None
+        if self._store is not None:
+            self._store.delete_queued(review_id)
+        return item
+
+    def _load_queued_reviews(self) -> None:
+        if self._store is None:
+            return
+        for raw in self._store.load_queued():
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                item = QueuedReview.from_dict(parsed)
+                self._queued[item.review_id] = item
 
 
 def _optional_retention_days(
@@ -870,6 +1479,90 @@ def _optional_region(
     if not isinstance(region, str):
         raise error("storage region must be a string")
     return region
+
+
+def _resolve_agent_id(explicit: Optional[str]) -> str:
+    chosen = explicit.strip() if isinstance(explicit, str) else ""
+    if not chosen:
+        from_env = env("LAYR_AGENT_ID")
+        chosen = from_env.strip() if isinstance(from_env, str) else ""
+    if not chosen:
+        return generate_id()
+    return chosen
+
+
+def _resolve_chain_id(
+    explicit: Optional[str], *, agent_name: str, environment: str
+) -> str:
+    chosen = explicit.strip() if isinstance(explicit, str) else ""
+    if not chosen:
+        from_env = env("LAYR_CHAIN_ID")
+        chosen = from_env.strip() if isinstance(from_env, str) else ""
+    if chosen:
+        return chosen
+    return f"{agent_name}/{environment}"
+
+
+def _rollback_hash(log: EvidenceLog, evidence_hash: str) -> None:
+    current = log.records()
+    if current and current[-1].evidence_hash == evidence_hash:
+        log.rollback_last()
+
+
+def _record_from_event(event: LayrEvent) -> EvidenceRecord:
+    payload = event.metadata.get("evidence_payload")
+    if not isinstance(payload, dict):
+        raise ExportError("evidence event is missing evidence_payload")
+    index = payload.get("evidence_index")
+    if isinstance(index, bool) or not isinstance(index, int):
+        raise ExportError("evidence event is missing evidence_index")
+    return EvidenceRecord(
+        index=index,
+        timestamp=event.timestamp,
+        prev_hash=event.prev_hash,
+        evidence_hash=event.evidence_hash,
+        payload=dict(payload),
+    )
+
+
+def _gap_fields(gap: ChainGap, *, dropped_hashes: Sequence[str]) -> Dict[str, object]:
+    return {
+        "gap_reason": gap.reason,
+        "expected_tip": gap.expected_tip,
+        "found_tip": gap.found_tip,
+        "broken_index": gap.broken_index,
+        "dropped_count": gap.dropped_count,
+        "dropped_hashes": list(dropped_hashes),
+    }
+
+
+def _gap_payload(
+    gap: ChainGap,
+    *,
+    timestamp: str,
+    agent_id: str,
+    agent_name: str,
+    session_id: str,
+    chain_id: str,
+    dropped_hashes: Sequence[str],
+) -> Dict[str, object]:
+    payload: Dict[str, object] = {
+        "action_type": "chain_gap",
+        "evidence_kind": "gap",
+        "decision_id": "chain_gap",
+        "outcome": "gap",
+        "reviewer": "",
+        "reason": gap.reason,
+        "agent_id": agent_id,
+        "agent_name": agent_name,
+        "session_id": session_id,
+        "summary": {},
+        "timestamp": timestamp,
+        "automatic": True,
+        "chain_id": chain_id,
+    }
+    payload.update(_gap_fields(gap, dropped_hashes=dropped_hashes))
+    return payload
 
 
 def _resolve_exporter(explicit: Optional[str]) -> tuple[str, bool]:
