@@ -55,12 +55,14 @@ class LayrCloudExporter(BaseExporter):
         self._endpoint = resolve_layr_endpoint(endpoint)
         self._raise_on_export_error = raise_on_export_error
         self._client: Optional[httpx.AsyncClient] = None
+        self.delivery_error: Optional[str] = None
 
     @property
     def endpoint(self) -> str:
         return self._endpoint
 
     async def export(self, events: Sequence[LayrEvent]) -> None:
+        self.delivery_error = None
         client = self._client
         if client is None:
             client = httpx.AsyncClient(timeout=10.0)
@@ -86,6 +88,10 @@ class LayrCloudExporter(BaseExporter):
     def _fail(self, status: str, reason: str) -> None:
         safe_reason = self._redact(_short_reason(reason) or "request failed")
         safe_endpoint = self._redact(self._endpoint)
+        self.delivery_error = (
+            "Layr export failed "
+            f"status={status} reason={safe_reason} endpoint={safe_endpoint}"
+        )
         logger.warning(
             "Layr export failed status=%s reason=%s endpoint=%s",
             status,
@@ -93,10 +99,7 @@ class LayrCloudExporter(BaseExporter):
             safe_endpoint,
         )
         if self._raise_on_export_error:
-            raise ExportError(
-                "Layr export failed "
-                f"status={status} reason={safe_reason} endpoint={safe_endpoint}"
-            )
+            raise ExportError(self.delivery_error)
 
     def _redact(self, text: str) -> str:
         if not self._api_key:

@@ -79,7 +79,9 @@ If `LAYR_API_KEY` is set and neither `exporter` nor `LAYR_EXPORTER` is set, the 
 
 `LAYR_MODE=local` (or `mode="local"`) always uses the local stdout exporter. That overrides `exporter="layr"`.
 
-A non-2xx response or a connection error logs a warning with the status, a short reason, and the endpoint. The API key is not logged. The host agent keeps running. Pass `raise_on_export_error=True` to raise `ExportError` instead.
+A non-2xx response or a connection error logs a warning with the status, a short reason, and the endpoint. The API key is not logged. The host agent keeps running. The batch is retried up to five times. Pass `raise_on_export_error=True` to raise `ExportError` instead of keeping the batch for another attempt.
+
+Ordinary `track()` events still use an in-memory queue of 5,000. With `fail_silent=True` (the default), a full queue or an exhausted retry drops those events, logs an error, and counts them on `agent.delivery_stats`. Evidence events are not dropped on that path. See [Evidence integrity](#evidence-integrity).
 
 ## See it in action
 
@@ -90,6 +92,8 @@ A non-2xx response or a connection error logs a warning with the status, a short
 `require_review` pauses a decision until a named person approves, overrides, or escalates it. The request and the outcome are normal `LayrEvent`s, so they export through OTLP, Datadog, Grafana, Layr Cloud, and local mode. Each review event is also appended to a hash chain.
 
 Outcomes are `approved`, `overridden`, `escalated`, and `timed_out`. `on_timeout` is `escalate` (emit a timeout, then an escalation), `deny`, or `queue`. `enforcement="shadow"` records the request and returns without waiting.
+
+`on_timeout="queue"` does not approve the action. It records `review_timed_out` with `queued: true` and keeps the review. `agent.queued_reviews()` lists those items. `await agent.resolve_queued_review(review_id, resolution)` appends the later human decision to the same hash chain. With `chain_store` set, the queue is still there after a process restart.
 
 ```python
 import asyncio
@@ -160,15 +164,23 @@ decision = agent.require_review_sync(
 
 To wait for a person outside the process, leave the callback empty and call `resolve` from another thread, or use `WebhookReviewBackend`. That backend POSTs the review to `url` (or calls your own `deliver` hook) and blocks until `handle_callback` receives the signed body. The signature header is `X-Layr-Signature: sha256=<hex>` over the raw body. Override and escalation require a non-empty reason.
 
+**Migration (0.5.0).** `secret` is required. Pass `secret=` or set `LAYR_WEBHOOK_SECRET`. A callback is rejected unless the signature matches, the JSON body includes `timestamp` (UTC ISO-8601 or unix seconds) inside the signed bytes, and that signature has not already been used. Timestamps older than `max_age_s` (default 300) or more than 30 seconds in the future are rejected. `allow_insecure=True` is the only way to accept an unsigned body, and it logs a warning. Decisions accepted that way record `callback_authenticated: false` in the hash.
+
 ```python
 from layr import Agent, WebhookReviewBackend
 
 backend = WebhookReviewBackend(url="https://reviews.example.com/layr", secret="whsec")
 agent = Agent(api_key="your-key", exporter="otlp", review_backend=backend)
 
-# inside the HTTP handler that receives the reviewer's decision:
+# The signed JSON body must include timestamp, for example:
+# {"review_id": "...", "outcome": "approved", "reviewer": "Ava Chen",
+#  "reason": "ok", "timestamp": "2026-12-17T14:02:11.123456+00:00",
+#  "reviewer_id": "U123", "reviewer_id_source": "slack",
+#  "reviewer_verification": "slack_user"}
 # backend.handle_callback(raw_body, request.headers["X-Layr-Signature"])
 ```
+
+A reviewer can be bound to an authenticated id. Pass `reviewer_id`, `reviewer_id_source` (for example `slack` or `app`), and `reviewer_verification` (for example `slack_user` or `app_session`) on `require_review`, `human_review`, `override`, `escalate`, or `ReviewResolution`. Those fields are part of the hashed payload. An id with no verification method is stored as `reviewer_verification: "unverified"`. A signed webhook records `callback_authenticated: true`. The SDK does not call Slack or your identity provider; it records the verification method the caller supplies.
 
 Explicit decisions that did not go through the checkpoint use the same chain:
 
@@ -202,9 +214,25 @@ evidence_hash = sha256(prev_hash + canonical_json(payload) + timestamp)
 
 `canonical_json` is UTF-8 JSON with sorted keys and no extra whitespace. The first record's `prev_hash` is 64 zeroes (`layr.GENESIS_HASH`). `timestamp` is the event's UTC timestamp. `verify_events` rebuilds the chain from exported events, including a JSON round trip. Pass `expected_tip=agent.evidence_log.tip` (or a tip you stored earlier) to detect a rewritten chain.
 
+The hash algorithm is unchanged. New evidence payloads include `chain_id`, so a hash computed by 0.4.1 for the same logical review will not match a 0.5.0 event. Events already stored by 0.4.1 still verify.
+
+### Evidence integrity
+
+`agent_id` is still a new random id on each `Agent()` unless you pass `agent_id=` or set `LAYR_AGENT_ID`. `chain_id` defaults to `"{agent_name}/{environment}"`. Override it with `chain_id=` or `LAYR_CHAIN_ID`. It is written into every evidence payload and, when set, onto the event as `chain_id`.
+
+The hash chain itself stays in memory until you set `chain_store` (or `LAYR_CHAIN_STORE`) to a SQLite path. The file is created mode `0600`. The next `Agent` with the same `chain_id` and path continues from the stored tip, including evidence that was accepted but not yet exported. If the file was truncated or a record no longer matches its hash, the SDK quarantines the broken tail and appends a `chain_gap` record (`evidence_kind="gap"`) that names the expected tip, the found tip, and how many records were lost. `verify_events` still succeeds: the gap is part of the chain, and `EvidenceVerification.gaps` counts those records.
+
+Evidence events (reviews, retention changes, and gap markers) are written to an outbox before export. A full in-memory queue or a failed export leaves them there and records the error on `agent.delivery_stats` (`outbox_pending`, `export_failures`, `last_error`). `on_delivery_failure` is called with the same message. They are retried on `flush()`, `aclose()`, and the background exporter. This is the default (`evidence_fail_closed=True`).
+
+`evidence_fail_closed=False` is the explicit opt-out. After the export retries are exhausted, those evidence events are dropped, `delivery_stats.dropped` increases, and a `chain_gap` record lists their hashes under `gap_reason="export_exhausted"`. Gap markers themselves are never dropped.
+
+`fail_silent` still applies only to ordinary `track()` events. Drops are logged at error and counted. `fail_silent=False` raises `ExportError` when the queue is full or a non-evidence export is given up. `raise_on_export_error=True` also raises when an evidence batch cannot be exported, after the events have been kept in the outbox.
+
+Without `chain_store`, the outbox is in memory. A crash can still lose events that had not been exported. Set `chain_store` when a restart must not lose them.
+
 ### Review event fields
 
-A review event keeps the usual `LayrEvent` fields. The hashed metadata also includes `evidence_kind`, `decision_id`, `outcome`, `reviewer`, `reason`, `automatic`, `prev_hash`, `evidence_hash`, and `decided_at`. Checkpoint events add `action`, `review_id`, `enforcement`, `on_timeout`, `timeout_s`, `escalate_to`, `requested_at`, and `review_latency_ms` where they apply. An override or escalation can include `from_action`, `to_action`, `from_reviewer`, and `to_reviewer`. A timeout escalation sets `automatic` to true.
+A review event keeps the usual `LayrEvent` fields. The hashed metadata also includes `evidence_kind`, `decision_id`, `outcome`, `reviewer`, `reason`, `automatic`, `chain_id`, `prev_hash`, `evidence_hash`, and `decided_at`. When a reviewer id is supplied it also includes `reviewer_id`, `reviewer_id_source`, and `reviewer_verification`. Webhook decisions include `callback_authenticated`. Checkpoint events add `action`, `review_id`, `enforcement`, `on_timeout`, `timeout_s`, `escalate_to`, `requested_at`, and `review_latency_ms` where they apply. An override or escalation can include `from_action`, `to_action`, `from_reviewer`, and `to_reviewer`. A timeout escalation sets `automatic` to true. A queued timeout sets `queued` to true. A later resolution sets `resolved_after_timeout` to true. A gap record adds `gap_reason`, `expected_tip`, `found_tip`, `broken_index`, `dropped_count`, and `dropped_hashes`.
 
 `configure_retention(days, region, immutable)` stores only the values you pass. Those values are copied onto later review events. Unset values are omitted.
 

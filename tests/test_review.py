@@ -19,6 +19,7 @@ from layr.review import (
     WebhookReviewBackend,
     sign_payload,
 )
+from layr.utils import utc_now_iso
 from layr.schema import LayrEvent
 
 
@@ -535,6 +536,7 @@ async def test_webhook_signature_and_delivery() -> None:
         "reviewer": "ava.chen@acme.com",
         "reason": "Adverse media hit — manual deny",
         "to_action": "deny_loan",
+        "timestamp": utc_now_iso(),
     }
     raw = json.dumps(payload).encode("utf-8")
     with pytest.raises(ReviewError):
@@ -556,7 +558,9 @@ async def test_webhook_signature_and_delivery() -> None:
             raise RuntimeError("webhook down")
 
     failing = WebhookReviewBackend(
-        url="https://reviews.example/hook", http_client=DownClient()
+        url="https://reviews.example/hook",
+        secret="whsec",
+        http_client=DownClient(),
     )
     agent.review_backend = failing
     with pytest.raises(ReviewError):

@@ -17,8 +17,11 @@ import hashlib
 import hmac
 import inspect
 import json
+import logging
+import time
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from threading import Lock
 from typing import (
     Awaitable,
@@ -38,6 +41,12 @@ import httpx
 from layr.evidence import canonical_json
 from layr.exceptions import ReviewError
 from layr.schema import LayrEvent
+from layr.utils import env
+
+logger = logging.getLogger("layr.review")
+
+_WEBHOOK_FUTURE_SKEW_S = 30.0
+_REPLAY_CACHE_LIMIT = 10000
 
 APPROVED = "approved"
 OVERRIDDEN = "overridden"
@@ -63,6 +72,43 @@ def _require_text(value: str, field_name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ReviewError(f"{field_name} is required")
     return value.strip()
+
+
+def _optional_text(value: str) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.strip()
+
+
+def reviewer_evidence(
+    *,
+    reviewer_id: str = "",
+    reviewer_id_source: str = "",
+    reviewer_verification: str = "",
+    callback_authenticated: Optional[bool] = None,
+) -> Dict[str, object]:
+    """Identity fields copied into the hashed evidence payload.
+
+    Empty fields are omitted so a name-only review keeps its previous shape.
+    A ``reviewer_id`` without a verification method is stored as
+    ``unverified`` so a bare identifier cannot be read as authenticated.
+    """
+    fields: Dict[str, object] = {}
+    ident = _optional_text(reviewer_id)
+    source = _optional_text(reviewer_id_source)
+    verification = _optional_text(reviewer_verification)
+    if ident:
+        fields["reviewer_id"] = ident
+        fields["reviewer_verification"] = verification or "unverified"
+    elif verification:
+        fields["reviewer_verification"] = verification
+    if source:
+        fields["reviewer_id_source"] = source
+    if callback_authenticated is not None:
+        if not isinstance(callback_authenticated, bool):
+            raise ReviewError("callback_authenticated must be a boolean")
+        fields["callback_authenticated"] = callback_authenticated
+    return fields
 
 
 def validate_timeout_action(on_timeout: str) -> TimeoutAction:
@@ -117,9 +163,22 @@ class ReviewRequest:
     requested_at: str
     evidence_hash: str
     escalate_to: str = ""
+    reviewer_id: str = ""
+    reviewer_id_source: str = ""
+    reviewer_verification: str = ""
+    chain_id: str = ""
 
     def to_dict(self) -> Dict[str, object]:
-        return asdict(self)
+        data = asdict(self)
+        for key in (
+            "reviewer_id",
+            "reviewer_id_source",
+            "reviewer_verification",
+            "chain_id",
+        ):
+            if data.get(key) == "":
+                data.pop(key, None)
+        return data
 
 
 @dataclass(frozen=True)
@@ -131,6 +190,10 @@ class ReviewResolution:
     reason: str = ""
     to_action: str = ""
     to_reviewer: str = ""
+    reviewer_id: str = ""
+    reviewer_id_source: str = ""
+    reviewer_verification: str = ""
+    callback_authenticated: Optional[bool] = None
 
     def __post_init__(self) -> None:
         outcome = validate_human_outcome(self.outcome)
@@ -138,9 +201,20 @@ class ReviewResolution:
         reason = self.reason.strip() if isinstance(self.reason, str) else ""
         if outcome in (OVERRIDDEN, ESCALATED) and not reason:
             raise ReviewError(f"{outcome} requires a non-empty reason")
+        if self.callback_authenticated is not None and not isinstance(
+            self.callback_authenticated, bool
+        ):
+            raise ReviewError("callback_authenticated must be a boolean")
         object.__setattr__(self, "outcome", outcome)
         object.__setattr__(self, "reviewer", reviewer)
         object.__setattr__(self, "reason", reason)
+        object.__setattr__(self, "reviewer_id", _optional_text(self.reviewer_id))
+        object.__setattr__(
+            self, "reviewer_id_source", _optional_text(self.reviewer_id_source)
+        )
+        object.__setattr__(
+            self, "reviewer_verification", _optional_text(self.reviewer_verification)
+        )
 
 
 @dataclass
@@ -158,6 +232,10 @@ class ReviewDecision:
     timeout_action: str = ""
     to_action: str = ""
     to_reviewer: str = ""
+    reviewer_id: str = ""
+    reviewer_id_source: str = ""
+    reviewer_verification: str = ""
+    callback_authenticated: Optional[bool] = None
     events: List[LayrEvent] = field(default_factory=list)
 
 
@@ -178,6 +256,7 @@ def decision_from_events(
     decided_at = metadata.get("decided_at", terminal.timestamp)
     evidence_hash = metadata.get("evidence_hash", "")
     prev_hash = metadata.get("prev_hash", "")
+    authenticated = metadata.get("callback_authenticated")
     return ReviewDecision(
         outcome=outcome,
         reviewer=reviewer,
@@ -190,8 +269,71 @@ def decision_from_events(
         timeout_action=timeout_action,
         to_action=to_action,
         to_reviewer=to_reviewer,
+        reviewer_id=_meta_str(metadata, "reviewer_id"),
+        reviewer_id_source=_meta_str(metadata, "reviewer_id_source"),
+        reviewer_verification=_meta_str(metadata, "reviewer_verification"),
+        callback_authenticated=authenticated if isinstance(authenticated, bool) else None,
         events=list(events),
     )
+
+
+def _meta_str(metadata: Mapping[str, object], key: str) -> str:
+    value = metadata.get(key, "")
+    if isinstance(value, str):
+        return value
+    return ""
+
+
+@dataclass(frozen=True)
+class QueuedReview:
+    """A review that timed out with ``on_timeout="queue"`` and can be resolved later."""
+
+    review_id: str
+    decision_id: str
+    action: str
+    reviewer: str
+    summary: Dict[str, object]
+    requested_at: str
+    queued_at: str
+    request_evidence_hash: str
+    timeout_s: float
+    escalate_to: str
+    agent_id: str
+    chain_id: str
+    reviewer_id: str = ""
+    reviewer_id_source: str = ""
+    reviewer_verification: str = ""
+
+    def to_dict(self) -> Dict[str, object]:
+        return asdict(self)
+
+    @staticmethod
+    def from_dict(data: Mapping[str, object]) -> "QueuedReview":
+        summary = data.get("summary")
+        if isinstance(summary, dict):
+            summary_value: Dict[str, object] = dict(summary)
+        else:
+            summary_value = {}
+        timeout = data.get("timeout_s", 0)
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise ReviewError("queued review is missing timeout_s")
+        return QueuedReview(
+            review_id=_require_text(_meta_str(data, "review_id"), "review_id"),
+            decision_id=_require_text(_meta_str(data, "decision_id"), "decision_id"),
+            action=_require_text(_meta_str(data, "action"), "action"),
+            reviewer=_require_text(_meta_str(data, "reviewer"), "reviewer"),
+            summary=summary_value,
+            requested_at=_meta_str(data, "requested_at"),
+            queued_at=_meta_str(data, "queued_at"),
+            request_evidence_hash=_meta_str(data, "request_evidence_hash"),
+            timeout_s=float(timeout),
+            escalate_to=_meta_str(data, "escalate_to"),
+            agent_id=_meta_str(data, "agent_id"),
+            chain_id=_meta_str(data, "chain_id"),
+            reviewer_id=_meta_str(data, "reviewer_id"),
+            reviewer_id_source=_meta_str(data, "reviewer_id_source"),
+            reviewer_verification=_meta_str(data, "reviewer_verification"),
+        )
 
 
 ReviewHandler = Callable[
@@ -353,16 +495,40 @@ class WebhookReviewBackend(ReviewBackend):
         deliver: Optional[DeliverHook] = None,
         http_client: Optional[httpx.AsyncClient] = None,
         delivery_timeout_s: float = 10.0,
+        allow_insecure: bool = False,
+        max_age_s: float = 300.0,
     ) -> None:
         if not url and deliver is None:
             raise ReviewError("webhook backend requires url or deliver hook")
+        if isinstance(max_age_s, bool) or not isinstance(max_age_s, (int, float)):
+            raise ReviewError("max_age_s must be a positive number")
+        if max_age_s <= 0:
+            raise ReviewError("max_age_s must be a positive number")
+        resolved_secret = secret.strip() if isinstance(secret, str) else ""
+        if not resolved_secret:
+            from_env = env("LAYR_WEBHOOK_SECRET")
+            resolved_secret = from_env.strip() if isinstance(from_env, str) else ""
+        if not resolved_secret and not allow_insecure:
+            raise ReviewError(
+                "webhook secret is required; set secret= or LAYR_WEBHOOK_SECRET, "
+                "or pass allow_insecure=True to accept unsigned callbacks"
+            )
+        if not resolved_secret and allow_insecure:
+            logger.warning(
+                "WebhookReviewBackend allow_insecure=True: "
+                "review callbacks are accepted without a signature"
+            )
         self._url = url
-        self._secret = secret
+        self._secret = resolved_secret
+        self._allow_insecure = allow_insecure
+        self._max_age_s = float(max_age_s)
         self._deliver = deliver
         self._client = http_client
         self._owns_client = False
         self._delivery_timeout_s = delivery_timeout_s
         self._inner = CallbackReviewBackend()
+        self._seen: Dict[str, float] = {}
+        self._replay_lock = Lock()
 
     def pending_ids(self) -> List[str]:
         return self._inner.pending_ids()
@@ -389,14 +555,29 @@ class WebhookReviewBackend(ReviewBackend):
         self._inner.discard(review_id)
 
     def handle_callback(self, body: bytes, signature: str = "") -> ReviewResolution:
-        """Apply a signed webhook callback and unblock ``require_review``."""
+        """Apply a signed webhook callback and unblock ``require_review``.
+
+        The signed JSON body must include ``timestamp`` (UTC ISO-8601 or unix
+        seconds). The same signature is rejected for ``max_age_s`` so a
+        captured callback cannot be replayed. ``allow_insecure=True`` skips
+        the signature, timestamp, and replay checks.
+        """
         if not isinstance(body, (bytes, bytearray)):
             raise ReviewError("webhook body must be bytes")
         raw = bytes(body)
+        authenticated: Optional[bool]
         if self._secret:
             expected = sign_payload(self._secret, raw)
             if not signature or not hmac.compare_digest(expected, signature):
                 raise ReviewError("invalid webhook signature")
+            authenticated = True
+        elif self._allow_insecure:
+            authenticated = False
+        else:
+            raise ReviewError(
+                "webhook secret is required; set secret= or LAYR_WEBHOOK_SECRET, "
+                "or pass allow_insecure=True to accept unsigned callbacks"
+            )
         try:
             parsed = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -406,9 +587,43 @@ class WebhookReviewBackend(ReviewBackend):
         review_id = parsed.get("review_id")
         if not isinstance(review_id, str) or not review_id:
             raise ReviewError("webhook body is missing review_id")
-        resolution = _resolution_from_payload(parsed)
+        if authenticated:
+            self._check_timestamp(parsed.get("timestamp"))
+            with self._replay_lock:
+                self._reject_replay(signature)
+                resolution = _resolution_from_payload(
+                    parsed, callback_authenticated=True
+                )
+                self.resolve(review_id, resolution, strict=True)
+                self._remember_replay(signature)
+            return resolution
+        resolution = _resolution_from_payload(parsed, callback_authenticated=False)
         self.resolve(review_id, resolution, strict=True)
         return resolution
+
+    def _check_timestamp(self, value: object) -> None:
+        moment = _parse_webhook_time(value)
+        delta = (datetime.now(timezone.utc) - moment).total_seconds()
+        if delta > self._max_age_s or delta < -_WEBHOOK_FUTURE_SKEW_S:
+            raise ReviewError("webhook timestamp is outside the allowed window")
+
+    def _reject_replay(self, signature: str) -> None:
+        self._purge_replays()
+        if signature in self._seen:
+            raise ReviewError("webhook replay detected")
+
+    def _remember_replay(self, signature: str) -> None:
+        self._seen[signature] = time.monotonic()
+
+    def _purge_replays(self) -> None:
+        cutoff = time.monotonic() - self._max_age_s
+        stale = [key for key, seen_at in self._seen.items() if seen_at < cutoff]
+        for key in stale:
+            del self._seen[key]
+        overflow = len(self._seen) - _REPLAY_CACHE_LIMIT
+        if overflow > 0:
+            for key in list(self._seen)[:overflow]:
+                del self._seen[key]
 
     async def aclose(self) -> None:
         if self._owns_client and self._client is not None:
@@ -448,21 +663,58 @@ class WebhookReviewBackend(ReviewBackend):
         response.raise_for_status()
 
 
-def _resolution_from_payload(payload: Mapping[str, object]) -> ReviewResolution:
+def _resolution_from_payload(
+    payload: Mapping[str, object],
+    *,
+    callback_authenticated: Optional[bool],
+) -> ReviewResolution:
     outcome = payload.get("outcome", "")
     reviewer = payload.get("reviewer", "")
     reason = payload.get("reason", "")
     to_action = payload.get("to_action", "")
     to_reviewer = payload.get("to_reviewer", "")
+    reviewer_id = payload.get("reviewer_id", "")
+    reviewer_id_source = payload.get("reviewer_id_source", "")
+    reviewer_verification = payload.get("reviewer_verification", "")
     if not isinstance(outcome, str) or not isinstance(reviewer, str):
         raise ReviewError("webhook resolution requires string outcome and reviewer")
+    if not isinstance(reviewer_id, str) or not isinstance(reviewer_id_source, str):
+        raise ReviewError("reviewer_id and reviewer_id_source must be strings")
+    if not isinstance(reviewer_verification, str):
+        raise ReviewError("reviewer_verification must be a string")
+    verification = reviewer_verification
+    if reviewer_id.strip() and not verification.strip() and callback_authenticated:
+        verification = "hmac_webhook"
     return ReviewResolution(
         outcome=validate_human_outcome(outcome),
         reviewer=reviewer,
         reason=reason if isinstance(reason, str) else "",
         to_action=to_action if isinstance(to_action, str) else "",
         to_reviewer=to_reviewer if isinstance(to_reviewer, str) else "",
+        reviewer_id=reviewer_id,
+        reviewer_id_source=reviewer_id_source,
+        reviewer_verification=verification,
+        callback_authenticated=callback_authenticated,
     )
+
+
+def _parse_webhook_time(value: object) -> datetime:
+    if isinstance(value, bool) or value is None or value == "":
+        raise ReviewError("webhook timestamp is required")
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(float(value), tz=timezone.utc)
+    if isinstance(value, str):
+        text = value.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError as exc:
+            raise ReviewError("webhook timestamp is not a valid time") from exc
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    raise ReviewError("webhook timestamp is required")
 
 
 def action_for_outcome(outcome: RecordedOutcome) -> str:

@@ -104,3 +104,4 @@ def _promote_evidence_fields(event: LayrEvent) -> None:
     event.decision_id = _md_str(metadata, "decision_id")
     event.prev_hash = _md_str(metadata, "prev_hash")
     event.evidence_hash = _md_str(metadata, "evidence_hash")
+    event.chain_id = _md_str(metadata, "chain_id")

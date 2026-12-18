@@ -1,4 +1,4 @@
-from layr.agent import Agent, AgentNetwork
+from layr.agent import Agent, AgentNetwork, DeliveryStats
 from layr.utils import SDK_VERSION as __version__
 from layr.evidence import (
     GENESIS_HASH,
@@ -13,6 +13,7 @@ from layr.review import (
     CallbackReviewBackend,
     ReviewBackend,
     ReviewDecision,
+    QueuedReview,
     ReviewRequest,
     ReviewResolution,
     WebhookReviewBackend,
@@ -24,6 +25,7 @@ __all__ = [
     "Agent",
     "AgentNetwork",
     "CallbackReviewBackend",
+    "DeliveryStats",
     "EvidenceError",
     "EvidenceLog",
     "EvidenceRecord",
@@ -31,6 +33,7 @@ __all__ = [
     "GENESIS_HASH",
     "LayrError",
     "LayrEvent",
+    "QueuedReview",
     "ReviewBackend",
     "ReviewDecision",
     "ReviewError",
